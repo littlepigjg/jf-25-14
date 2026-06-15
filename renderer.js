@@ -18,13 +18,27 @@ let historyHasMore = false;
 let historyTotal = 0;
 let currentFiles = [];
 
+let alertTypeChart;
+let alertLevelChart;
+let alertsData = [];
+let alertsOffset = 0;
+let alertsPage = 1;
+let alertsPageSize = 50;
+let alertsTotal = 0;
+let alertsHasMore = false;
+let selectedAlertIds = new Set();
+
 document.addEventListener('DOMContentLoaded', () => {
   initCharts();
+  initAlertCharts();
   bindEvents();
+  bindAlertEvents();
   ipcRenderer.send('get-thresholds');
   ipcRenderer.send('get-logging-status');
   ipcRenderer.send('get-alert-history');
+  ipcRenderer.send('get-alert-overview');
   setDefaultDates();
+  setAlertDefaultDates();
 });
 
 function setDefaultDates() {
@@ -38,6 +52,78 @@ function setDefaultDates() {
 
 function formatDateTimeLocal(date) {
   return date.toISOString().slice(0, 16);
+}
+
+function setAlertDefaultDates() {
+  const now = new Date();
+  const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+  document.getElementById('alertStartTime').value = formatDateTimeLocal(weekAgo);
+  document.getElementById('alertEndTime').value = formatDateTimeLocal(now);
+}
+
+function initAlertCharts() {
+  const baseOptions = {
+    responsive: true,
+    maintainAspectRatio: false,
+    plugins: {
+      legend: {
+        display: true,
+        position: 'top',
+        labels: {
+          color: '#94a3b8',
+          font: { size: 11 }
+        }
+      }
+    }
+  };
+
+  const typeCtx = document.getElementById('alertTypeChart');
+  if (typeCtx) {
+    alertTypeChart = new Chart(typeCtx.getContext('2d'), {
+      type: 'doughnut',
+      data: {
+        labels: [],
+        datasets: [{
+          data: [],
+          backgroundColor: ['#7c3aed', '#10b981', '#f59e0b', '#3b82f6']
+        }]
+      },
+      options: {
+        ...baseOptions,
+        plugins: {
+          ...baseOptions.plugins,
+          legend: {
+            ...baseOptions.plugins.legend,
+            position: 'right'
+          }
+        }
+      }
+    });
+  }
+
+  const levelCtx = document.getElementById('alertLevelChart');
+  if (levelCtx) {
+    alertLevelChart = new Chart(levelCtx.getContext('2d'), {
+      type: 'pie',
+      data: {
+        labels: ['严重', '警告'],
+        datasets: [{
+          data: [0, 0],
+          backgroundColor: ['#ef4444', '#f59e0b']
+        }]
+      },
+      options: {
+        ...baseOptions,
+        plugins: {
+          ...baseOptions.plugins,
+          legend: {
+            ...baseOptions.plugins.legend,
+            position: 'right'
+          }
+        }
+      }
+    });
+  }
 }
 
 function initCharts() {
@@ -297,6 +383,12 @@ function switchTab(tab) {
 
   if (tab === 'files') {
     refreshFiles();
+  }
+  if (tab === 'alerts') {
+    if (alertsData.length === 0) {
+      queryAlerts();
+    }
+    ipcRenderer.send('get-alert-overview');
   }
 }
 
@@ -868,4 +960,398 @@ function escapeHtml(text) {
   const div = document.createElement('div');
   div.textContent = text;
   return div.innerHTML;
+}
+
+function bindAlertEvents() {
+  const btnQueryAlerts = document.getElementById('btnQueryAlerts');
+  if (btnQueryAlerts) btnQueryAlerts.addEventListener('click', queryAlerts);
+
+  const btnResetAlertFilters = document.getElementById('btnResetAlertFilters');
+  if (btnResetAlertFilters) btnResetAlertFilters.addEventListener('click', resetAlertFilters);
+
+  const btnRefreshAlerts = document.getElementById('btnRefreshAlerts');
+  if (btnRefreshAlerts) btnRefreshAlerts.addEventListener('click', queryAlerts);
+
+  const btnExportAlerts = document.getElementById('btnExportAlerts');
+  if (btnExportAlerts) btnExportAlerts.addEventListener('click', exportAlertsCSV);
+
+  const btnClearOldAlerts = document.getElementById('btnClearOldAlerts');
+  if (btnClearOldAlerts) btnClearOldAlerts.addEventListener('click', openClearAlertsModal);
+
+  const btnPrevAlertsPage = document.getElementById('btnPrevAlertsPage');
+  if (btnPrevAlertsPage) btnPrevAlertsPage.addEventListener('click', prevAlertsPage);
+
+  const btnNextAlertsPage = document.getElementById('btnNextAlertsPage');
+  if (btnNextAlertsPage) btnNextAlertsPage.addEventListener('click', nextAlertsPage);
+
+  const btnDeleteSelectedAlerts = document.getElementById('btnDeleteSelectedAlerts');
+  if (btnDeleteSelectedAlerts) btnDeleteSelectedAlerts.addEventListener('click', deleteSelectedAlerts);
+
+  const selectAllAlerts = document.getElementById('selectAllAlerts');
+  if (selectAllAlerts) {
+    selectAllAlerts.addEventListener('change', (e) => {
+      const isChecked = e.target.checked;
+      document.querySelectorAll('.alert-checkbox').forEach(cb => {
+        cb.checked = isChecked;
+        const id = cb.dataset.id;
+        if (isChecked) selectedAlertIds.add(id);
+        else selectedAlertIds.delete(id);
+      });
+      updateDeleteButtonState();
+    });
+  }
+
+  const btnCloseClearAlerts = document.getElementById('btnCloseClearAlerts');
+  if (btnCloseClearAlerts) btnCloseClearAlerts.addEventListener('click', closeClearAlertsModal);
+
+  const btnCancelClearAlerts = document.getElementById('btnCancelClearAlerts');
+  if (btnCancelClearAlerts) btnCancelClearAlerts.addEventListener('click', closeClearAlertsModal);
+
+  const btnConfirmClearAlerts = document.getElementById('btnConfirmClearAlerts');
+  if (btnConfirmClearAlerts) btnConfirmClearAlerts.addEventListener('click', confirmClearAlerts);
+}
+
+function queryAlerts() {
+  const startTime = document.getElementById('alertStartTime').value;
+  const endTime = document.getElementById('alertEndTime').value;
+  const typeFilter = document.getElementById('alertTypeFilter').value;
+  const levelFilter = document.getElementById('alertLevelFilter').value;
+  const keyword = document.getElementById('alertKeyword').value.trim();
+
+  alertsOffset = 0;
+  alertsPage = 1;
+  alertsData = [];
+  selectedAlertIds.clear();
+
+  const options = {
+    startTime: startTime ? new Date(startTime).toISOString() : null,
+    endTime: endTime ? new Date(endTime).toISOString() : null,
+    types: typeFilter ? [typeFilter] : null,
+    levels: levelFilter ? [levelFilter] : null,
+    keyword: keyword || null,
+    limit: alertsPageSize,
+    offset: 0
+  };
+
+  ipcRenderer.send('query-alerts', options);
+  ipcRenderer.send('get-alert-statistics', {
+    startTime: options.startTime,
+    endTime: options.endTime
+  });
+}
+
+function resetAlertFilters() {
+  document.getElementById('alertTypeFilter').value = '';
+  document.getElementById('alertLevelFilter').value = '';
+  document.getElementById('alertKeyword').value = '';
+  setAlertDefaultDates();
+  queryAlerts();
+}
+
+function prevAlertsPage() {
+  if (alertsPage <= 1) return;
+  alertsPage--;
+  alertsOffset = (alertsPage - 1) * alertsPageSize;
+  loadAlertsPage();
+}
+
+function nextAlertsPage() {
+  if (!alertsHasMore) return;
+  alertsPage++;
+  alertsOffset = (alertsPage - 1) * alertsPageSize;
+  loadAlertsPage();
+}
+
+function loadAlertsPage() {
+  const startTime = document.getElementById('alertStartTime').value;
+  const endTime = document.getElementById('alertEndTime').value;
+  const typeFilter = document.getElementById('alertTypeFilter').value;
+  const levelFilter = document.getElementById('alertLevelFilter').value;
+  const keyword = document.getElementById('alertKeyword').value.trim();
+
+  selectedAlertIds.clear();
+  document.getElementById('selectAllAlerts').checked = false;
+
+  ipcRenderer.send('query-alerts', {
+    startTime: startTime ? new Date(startTime).toISOString() : null,
+    endTime: endTime ? new Date(endTime).toISOString() : null,
+    types: typeFilter ? [typeFilter] : null,
+    levels: levelFilter ? [levelFilter] : null,
+    keyword: keyword || null,
+    limit: alertsPageSize,
+    offset: alertsOffset
+  });
+}
+
+function exportAlertsCSV() {
+  const startTime = document.getElementById('alertStartTime').value;
+  const endTime = document.getElementById('alertEndTime').value;
+  const typeFilter = document.getElementById('alertTypeFilter').value;
+  const levelFilter = document.getElementById('alertLevelFilter').value;
+  const keyword = document.getElementById('alertKeyword').value.trim();
+
+  ipcRenderer.send('export-alerts-csv', {
+    startTime: startTime ? new Date(startTime).toISOString() : null,
+    endTime: endTime ? new Date(endTime).toISOString() : null,
+    types: typeFilter ? [typeFilter] : null,
+    levels: levelFilter ? [levelFilter] : null,
+    keyword: keyword || null
+  });
+  showToast('info', '正在导出告警数据，请稍候...');
+}
+
+function openClearAlertsModal() {
+  document.getElementById('clearAlertsModal').classList.add('active');
+}
+
+function closeClearAlertsModal() {
+  document.getElementById('clearAlertsModal').classList.remove('active');
+}
+
+function confirmClearAlerts() {
+  const days = parseInt(document.getElementById('clearAlertsDays').value);
+  if (confirm(`确定要删除 ${days} 天前的所有告警记录吗？此操作不可撤销。`)) {
+    ipcRenderer.send('clear-old-alerts', days);
+  }
+}
+
+function deleteSelectedAlerts() {
+  if (selectedAlertIds.size === 0) return;
+  if (confirm(`确定要删除选中的 ${selectedAlertIds.size} 条告警记录吗？此操作不可撤销。`)) {
+    ipcRenderer.send('delete-alerts', Array.from(selectedAlertIds));
+  }
+}
+
+function updateDeleteButtonState() {
+  const btn = document.getElementById('btnDeleteSelectedAlerts');
+  if (btn) {
+    btn.disabled = selectedAlertIds.size === 0;
+  }
+}
+
+ipcRenderer.on('alerts-query-result', (event, result) => {
+  if (result.error) {
+    showToast('error', `查询失败: ${result.error}`);
+    return;
+  }
+
+  alertsData = result.data;
+  alertsTotal = result.total;
+  alertsHasMore = result.hasMore;
+
+  renderAlertsTable(result.data);
+  updateAlertsSummary(result.total);
+  updateAlertsPagination();
+});
+
+ipcRenderer.on('alert-statistics', (event, stats) => {
+  updateAlertOverview(stats);
+  updateAlertTypeChart(stats);
+  updateAlertLevelChart(stats);
+  renderAlertHeatmap(stats);
+  renderTopProcesses(stats);
+});
+
+ipcRenderer.on('alert-overview', (event, overview) => {
+  document.getElementById('alertTotalCount').textContent = overview.total.toLocaleString();
+  document.getElementById('alertTodayCount').textContent = overview.today.toLocaleString();
+  document.getElementById('alertCriticalCount').textContent = overview.critical.toLocaleString();
+});
+
+ipcRenderer.on('alerts-export-success', (event, data) => {
+  showToast('success', `告警数据已导出到: ${data.file}`);
+});
+
+ipcRenderer.on('alerts-export-error', (event, data) => {
+  showToast('error', `导出失败: ${data.error}`);
+});
+
+ipcRenderer.on('alerts-deleted', (event, result) => {
+  showToast('success', `已删除 ${result.count} 条告警记录`);
+  selectedAlertIds.clear();
+  queryAlerts();
+  ipcRenderer.send('get-alert-overview');
+});
+
+ipcRenderer.on('old-alerts-cleared', (event, result) => {
+  showToast('success', `已清除 ${result.count} 条旧告警记录`);
+  closeClearAlertsModal();
+  queryAlerts();
+  ipcRenderer.send('get-alert-overview');
+});
+
+function renderAlertsTable(data) {
+  const tbody = document.getElementById('alertsTableBody');
+  if (!tbody) return;
+
+  if (data.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="11" class="empty-state">该筛选条件下没有告警记录</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = data.map(alert => {
+    const typeName = getAlertTypeName(alert.type);
+    const levelName = getAlertLevelName(alert.level);
+    const levelBadgeClass = alert.level === 'critical' ? 'level-critical' : 'level-warning';
+    const duration = formatDuration(alert.durationMs);
+    const procName = alert.processInfo ? escapeHtml(alert.processInfo.name) : '-';
+    const procPid = alert.processInfo ? alert.processInfo.pid : '';
+    const statusClass = alert.acknowledged ? 'status-acknowledged' : 'status-pending';
+    const statusText = alert.acknowledged ? '已确认' : '待确认';
+
+    return `
+      <tr class="${alert.acknowledged ? 'alert-row-acked' : ''}">
+        <td>
+          <input type="checkbox" class="alert-checkbox" data-id="${alert.id}"
+            ${selectedAlertIds.has(alert.id) ? 'checked' : ''}>
+        </td>
+        <td>${new Date(alert.timestamp).toLocaleString('zh-CN')}</td>
+        <td><span class="alert-type-badge type-${alert.type}">${typeName}</span></td>
+        <td><span class="alert-level-badge ${levelBadgeClass}">${levelName}</span></td>
+        <td>${escapeHtml(alert.message)}</td>
+        <td style="color: ${alert.value >= 90 ? 'var(--danger-color)' : 'var(--warning-color)'}">${alert.value.toFixed(1)}%</td>
+        <td>${alert.threshold}%</td>
+        <td>${duration}</td>
+        <td>${procName}${procPid ? ` <span class="text-muted">(PID: ${procPid})</span>` : ''}</td>
+        <td><span class="alert-status ${statusClass}">${statusText}</span></td>
+        <td>
+          ${!alert.acknowledged ? `<button class="btn btn-outline btn-xs" onclick="acknowledgeAlert('${alert.id}')">确认</button>` : '-'}
+        </td>
+      </tr>
+    `;
+  }).join('');
+
+  document.querySelectorAll('.alert-checkbox').forEach(cb => {
+    cb.addEventListener('change', (e) => {
+      const id = e.target.dataset.id;
+      if (e.target.checked) selectedAlertIds.add(id);
+      else selectedAlertIds.delete(id);
+      updateDeleteButtonState();
+      const allChecked = document.querySelectorAll('.alert-checkbox').length === selectedAlertIds.size;
+      document.getElementById('selectAllAlerts').checked = allChecked;
+    });
+  });
+}
+
+function acknowledgeAlert(id) {
+  ipcRenderer.send('acknowledge-alert', id);
+}
+
+function updateAlertsSummary(total) {
+  const summary = document.getElementById('alertsHistorySummary');
+  if (!summary) return;
+  summary.innerHTML = `
+    <span>共找到 <strong>${total.toLocaleString()}</strong> 条告警记录</span>
+    <span>当前显示第 <strong>${alertsOffset + 1}</strong> - <strong>${Math.min(alertsOffset + alertsPageSize, total)}</strong> 条</span>
+  `;
+}
+
+function updateAlertsPagination() {
+  const totalPages = Math.ceil(alertsTotal / alertsPageSize);
+  document.getElementById('alertsPageInfo').textContent = `第 ${alertsPage} / ${Math.max(1, totalPages)} 页`;
+  document.getElementById('btnPrevAlertsPage').disabled = alertsPage <= 1;
+  document.getElementById('btnNextAlertsPage').disabled = !alertsHasMore;
+}
+
+function updateAlertOverview(stats) {
+  document.getElementById('alertWarningCount').textContent = stats.warningCount.toLocaleString();
+}
+
+function updateAlertTypeChart(stats) {
+  if (!alertTypeChart) return;
+
+  const typeNames = {
+    cpu: 'CPU使用率',
+    memory: '内存使用率',
+    disk: '磁盘使用率',
+    network: '网络流量'
+  };
+
+  const labels = Object.keys(stats.typeStats).map(k => typeNames[k] || k);
+  const data = Object.values(stats.typeStats).map(v => v.count);
+
+  alertTypeChart.data.labels = labels;
+  alertTypeChart.data.datasets[0].data = data;
+  alertTypeChart.update('none');
+}
+
+function updateAlertLevelChart(stats) {
+  if (!alertLevelChart) return;
+
+  alertLevelChart.data.datasets[0].data = [stats.criticalCount, stats.warningCount];
+  alertLevelChart.update('none');
+}
+
+function renderAlertHeatmap(stats) {
+  const heatmap = document.getElementById('alertHeatmap');
+  if (!heatmap) return;
+
+  const maxCount = Math.max(...stats.hourlyStats.map(h => h.count), 1);
+
+  heatmap.innerHTML = stats.hourlyStats.map(h => {
+    const intensity = h.count / maxCount;
+    const bgColor = intensity > 0.8 ? '#ef4444' :
+                    intensity > 0.5 ? '#f59e0b' :
+                    intensity > 0.2 ? '#eab308' :
+                    intensity > 0 ? '#84cc16' : '#334155';
+    const opacity = intensity > 0 ? 0.5 + intensity * 0.5 : 0.3;
+
+    return `
+      <div class="heatmap-cell" title="${h.hour}:00 - ${h.hour + 1}:00: ${h.count} 条"
+        style="background-color: ${bgColor}; opacity: ${opacity};">
+        <span class="heatmap-hour">${h.hour}</span>
+        <span class="heatmap-count">${h.count}</span>
+      </div>
+    `;
+  }).join('');
+}
+
+function renderTopProcesses(stats) {
+  const container = document.getElementById('alertTopProcesses');
+  if (!container) return;
+
+  if (stats.topProcesses.length === 0) {
+    container.innerHTML = '<div class="empty-state-sm">暂无数据</div>';
+    return;
+  }
+
+  container.innerHTML = stats.topProcesses.map((p, i) => `
+    <div class="top-process-item">
+      <span class="top-process-rank">${i + 1}</span>
+      <div class="top-process-info">
+        <div class="top-process-name">${escapeHtml(p.name)}</div>
+        <div class="top-process-meta">${p.count}次告警 | CPU: ${p.avgCpu}% | 内存: ${p.avgMem}%</div>
+      </div>
+    </div>
+  `).join('');
+}
+
+function getAlertTypeName(type) {
+  const names = {
+    cpu: 'CPU',
+    memory: '内存',
+    disk: '磁盘',
+    network: '网络'
+  };
+  return names[type] || type;
+}
+
+function getAlertLevelName(level) {
+  const names = {
+    critical: '严重',
+    warning: '警告',
+    info: '信息'
+  };
+  return names[level] || level;
+}
+
+function formatDuration(ms) {
+  if (!ms || ms < 1000) return '< 1秒';
+  const seconds = Math.floor(ms / 1000);
+  const minutes = Math.floor(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+
+  if (hours > 0) return `${hours}小时${minutes % 60}分`;
+  if (minutes > 0) return `${minutes}分${seconds % 60}秒`;
+  return `${seconds}秒`;
 }

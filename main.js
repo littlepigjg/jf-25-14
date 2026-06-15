@@ -1,7 +1,9 @@
 const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const si = require('systeminformation');
 const path = require('path');
+const fs = require('fs');
 const LogManager = require('./log-manager');
+const AlertManager = require('./alert-manager');
 
 let mainWindow;
 let monitoringInterval = null;
@@ -12,12 +14,14 @@ let alertThresholds = {
   network: 100
 };
 let alertHistory = [];
+let activeAlerts = {};
 let maxHistoryPoints = 60;
 let logIntervalMs = 60000;
 let splitStrategy = 'daily';
 let maxFileSize = 50 * 1024 * 1024;
 
 let logManager = null;
+let alertManager = null;
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -38,8 +42,12 @@ function createWindow() {
   });
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   createWindow();
+  
+  alertManager = new AlertManager();
+  await alertManager.init(path.join(app.getPath('userData'), 'alert-db'));
+  
   startMonitoring();
 
   app.on('activate', () => {
@@ -53,6 +61,9 @@ app.on('window-all-closed', async () => {
   stopMonitoring();
   if (logManager) {
     await logManager.stop();
+  }
+  if (alertManager) {
+    await alertManager.close();
   }
   if (process.platform !== 'darwin') {
     app.quit();
@@ -154,43 +165,76 @@ async function collectSystemData() {
   };
 }
 
+function getTopProcessByType(data, type) {
+  if (!data.topProcesses || data.topProcesses.length === 0) return null;
+  const sorted = [...data.topProcesses].sort((a, b) => {
+    if (type === 'memory') return b.mem - a.mem;
+    return b.cpu - a.cpu;
+  });
+  return sorted[0] || null;
+}
+
 function checkAlerts(data) {
   const alerts = [];
-  
-  if (data.cpu.usage >= alertThresholds.cpu) {
-    alerts.push({
-      type: 'cpu',
-      level: data.cpu.usage >= 95 ? 'critical' : 'warning',
-      message: `CPU使用率过高: ${data.cpu.usage}%`,
-      value: data.cpu.usage,
-      threshold: alertThresholds.cpu,
-      timestamp: data.timestamp
-    });
-  }
-  
-  if (data.memory.usage >= alertThresholds.memory) {
-    alerts.push({
-      type: 'memory',
-      level: data.memory.usage >= 95 ? 'critical' : 'warning',
-      message: `内存使用率过高: ${data.memory.usage}%`,
-      value: data.memory.usage,
-      threshold: alertThresholds.memory,
-      timestamp: data.timestamp
-    });
-  }
-  
-  if (data.disk.usage >= alertThresholds.disk) {
-    alerts.push({
-      type: 'disk',
-      level: data.disk.usage >= 98 ? 'critical' : 'warning',
-      message: `磁盘使用率过高: ${data.disk.usage}%`,
-      value: data.disk.usage,
-      threshold: alertThresholds.disk,
-      timestamp: data.timestamp
-    });
-  }
+  const now = Date.now();
+  const alertTypes = [
+    { key: 'cpu', threshold: alertThresholds.cpu, criticalThreshold: 95, usage: data.cpu.usage, name: 'CPU使用率' },
+    { key: 'memory', threshold: alertThresholds.memory, criticalThreshold: 95, usage: data.memory.usage, name: '内存使用率' },
+    { key: 'disk', threshold: alertThresholds.disk, criticalThreshold: 98, usage: data.disk.usage, name: '磁盘使用率' }
+  ];
+
+  alertTypes.forEach(({ key, threshold, criticalThreshold, usage, name }) => {
+    const isActive = usage >= threshold;
+    
+    if (isActive) {
+      if (!activeAlerts[key]) {
+        activeAlerts[key] = {
+          startTime: now,
+          startTimeISO: data.timestamp,
+          maxValue: usage,
+          lastValue: usage,
+          processInfo: getTopProcessByType(data, key)
+        };
+      } else {
+        activeAlerts[key].lastValue = usage;
+        activeAlerts[key].maxValue = Math.max(activeAlerts[key].maxValue, usage);
+        activeAlerts[key].processInfo = getTopProcessByType(data, key);
+      }
+
+      const durationMs = now - activeAlerts[key].startTime;
+      const level = usage >= criticalThreshold ? 'critical' : 'warning';
+      
+      alerts.push({
+        type: key,
+        level,
+        message: `${name}过高: ${usage.toFixed(1)}%`,
+        value: parseFloat(usage.toFixed(2)),
+        threshold,
+        timestamp: data.timestamp,
+        durationMs,
+        processInfo: activeAlerts[key].processInfo,
+        systemSnapshot: {
+          cpu: data.cpu.usage,
+          memory: data.memory.usage,
+          disk: data.disk.usage,
+          networkUp: data.network.upMB,
+          networkDown: data.network.downMB
+        }
+      });
+    } else {
+      if (activeAlerts[key]) {
+        delete activeAlerts[key];
+      }
+    }
+  });
   
   if (alerts.length > 0) {
+    alerts.forEach(alert => {
+      if (alertManager) {
+        alertManager.addAlert(alert);
+      }
+    });
+
     alertHistory.unshift(...alerts);
     if (alertHistory.length > 100) {
       alertHistory = alertHistory.slice(0, 100);
@@ -388,4 +432,106 @@ ipcMain.on('delete-old-logs', async (event, daysToKeep) => {
 
 ipcMain.on('get-history-data', (event) => {
   event.reply('history-data', []);
+});
+
+ipcMain.on('query-alerts', async (event, options = {}) => {
+  if (!alertManager) {
+    event.reply('alerts-query-result', { data: [], total: 0, hasMore: false });
+    return;
+  }
+  try {
+    const result = await alertManager.queryAlerts(options);
+    event.reply('alerts-query-result', result);
+  } catch (err) {
+    event.reply('alerts-query-result', { data: [], total: 0, hasMore: false, error: err.message });
+  }
+});
+
+ipcMain.on('get-alert-statistics', async (event, options = {}) => {
+  if (!alertManager) {
+    event.reply('alert-statistics', {
+      total: 0, criticalCount: 0, warningCount: 0,
+      typeStats: {}, levelStats: {}, hourlyStats: [], dailyStats: {}, topProcesses: []
+    });
+    return;
+  }
+  try {
+    const stats = await alertManager.getStatistics(options);
+    event.reply('alert-statistics', stats);
+  } catch (err) {
+    event.reply('alert-statistics-error', { error: err.message });
+  }
+});
+
+ipcMain.on('export-alerts-csv', async (event, options = {}) => {
+  if (!alertManager) {
+    event.reply('alerts-export-error', { error: '告警数据库未初始化' });
+    return;
+  }
+
+  try {
+    const csvData = await alertManager.exportToCSV(options);
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: '导出告警历史',
+      defaultPath: `alerts_report_${new Date().toISOString().slice(0, 10)}.csv`,
+      filters: [{ name: 'CSV 文件', extensions: ['csv'] }]
+    });
+
+    if (result.canceled) return;
+
+    fs.writeFileSync(result.filePath, csvData, 'utf-8');
+    event.reply('alerts-export-success', { file: result.filePath });
+  } catch (err) {
+    event.reply('alerts-export-error', { error: err.message });
+  }
+});
+
+ipcMain.on('acknowledge-alert', async (event, id) => {
+  if (!alertManager) return;
+  try {
+    const alert = await alertManager.acknowledgeAlert(id);
+    event.reply('alert-updated', alert);
+  } catch (err) {
+    console.error('确认告警失败:', err);
+  }
+});
+
+ipcMain.on('delete-alerts', async (event, ids) => {
+  if (!alertManager) return;
+  try {
+    const count = await alertManager.deleteAlerts(ids);
+    event.reply('alerts-deleted', { count });
+  } catch (err) {
+    event.reply('alerts-delete-error', { error: err.message });
+  }
+});
+
+ipcMain.on('clear-old-alerts', async (event, daysToKeep) => {
+  if (!alertManager) return;
+  try {
+    const count = await alertManager.clearOldAlerts(daysToKeep);
+    event.reply('old-alerts-cleared', { count });
+  } catch (err) {
+    event.reply('old-alerts-clear-error', { error: err.message });
+  }
+});
+
+ipcMain.on('get-alert-overview', async (event) => {
+  if (!alertManager) {
+    event.reply('alert-overview', { total: 0, today: 0, critical: 0 });
+    return;
+  }
+  try {
+    const stats = await alertManager.getStatistics({
+      startTime: new Date(new Date().setHours(0, 0, 0, 0)).toISOString()
+    });
+    const allStats = await alertManager.getStatistics({});
+    event.reply('alert-overview', {
+      total: allStats.total,
+      today: stats.total,
+      critical: allStats.criticalCount
+    });
+  } catch (err) {
+    event.reply('alert-overview', { total: 0, today: 0, critical: 0 });
+  }
 });
